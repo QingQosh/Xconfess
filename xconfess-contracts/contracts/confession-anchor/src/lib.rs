@@ -14,6 +14,7 @@ mod access_control;
 
 #[path = "../../emergency_pause/mod.rs"]
 mod emergency_pause;
+pub use emergency_pause::PauseAuditRecord;
 
 pub const CONTRACT_SEMVER_MAJOR: u32 = 1;
 pub const CONTRACT_SEMVER_MINOR: u32 = 0;
@@ -25,6 +26,7 @@ pub const UPGRADE_POLICY_VERSION: u32 = 1;
 
 const CAPABILITY_ANCHOR_V1: Symbol = symbol_short!("anchorv1");
 const CAPABILITY_VERIFY_V1: Symbol = symbol_short!("verifyv1");
+const CAPABILITY_ROOT_V1: Symbol = symbol_short!("rootv1");
 const CAPABILITY_COUNT_V1: Symbol = symbol_short!("countv1");
 const CAPABILITY_EVENT_V1: Symbol = symbol_short!("eventsv1");
 const CAPABILITY_META_V1: Symbol = symbol_short!("meta_v1");
@@ -50,7 +52,12 @@ pub enum DataKey {
     /// Absent before `migrate()` is called; 0 means no anchor has occurred
     /// since migration (i.e. pre-migration anchors are not back-filled).
     LastAnchorTimestamp,
+    /// Root of a Merkle tree containing confession commitments.
+    AnchorRoot(BytesN<32>),
 }
+
+const ANCHOR_ROOT_TTL_THRESHOLD: u32 = 100_000;
+const ANCHOR_ROOT_TTL_LEDGERS: u32 = 200_000;
 
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -100,6 +107,14 @@ pub struct ConfessionAnchoredEvent {
     pub anchor_height: u32,
 }
 
+#[contractevent(topics = ["anchor_root_recorded"], data_format = "vec")]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AnchorRootRecordedEvent {
+    #[topic]
+    pub root: BytesN<32>,
+    pub ledger: u32,
+}
+
 #[contractevent(topics = ["version_compatibility_checked"], data_format = "vec")]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct VersionCompatibilityCheckedEvent {
@@ -134,6 +149,7 @@ pub enum Error {
     AlreadyOperator = 13,
     NotOperator = 14,
     IncompatibleUpgrade = 15,
+    PauseReasonTooLong = 16,
 }
 
 impl From<access_control::AccessError> for Error {
@@ -160,6 +176,7 @@ impl From<emergency_pause::errors::PauseError> for Error {
             emergency_pause::errors::PauseError::NotPaused => Self::NotPaused,
             emergency_pause::errors::PauseError::Unauthorized => Self::Unauthorized,
             emergency_pause::errors::PauseError::ContractPaused => Self::ContractPaused,
+            emergency_pause::errors::PauseError::ReasonTooLong => Self::PauseReasonTooLong,
         }
     }
 }
@@ -184,6 +201,7 @@ fn supported_capabilities(env: &Env) -> Vec<Symbol> {
     let mut out = Vec::new(env);
     out.push_back(CAPABILITY_ANCHOR_V1);
     out.push_back(CAPABILITY_VERIFY_V1);
+    out.push_back(CAPABILITY_ROOT_V1);
     out.push_back(CAPABILITY_COUNT_V1);
     out.push_back(CAPABILITY_EVENT_V1);
     out.push_back(CAPABILITY_META_V1);
@@ -264,6 +282,57 @@ impl ConfessionAnchor {
             .expect("confession data must exist if key is present");
 
         Some(data.timestamp)
+    }
+
+    /// Record an immutable Merkle root for independent commitment proofs.
+    /// Only the contract owner or an admin may publish roots.
+    /// Repeating a registration is idempotent and returns the original ledger.
+    pub fn record_anchor_root(
+        env: Env,
+        caller: Address,
+        root: BytesN<32>,
+    ) -> Result<u32, Error> {
+        access_control::require_admin_or_owner(&env, &caller).map_err(Error::from)?;
+
+        let key = DataKey::AnchorRoot(root.clone());
+        let storage = env.storage().persistent();
+        if let Some(ledger) = storage.get::<_, u32>(&key) {
+            storage.extend_ttl(
+                &key,
+                ANCHOR_ROOT_TTL_THRESHOLD,
+                ANCHOR_ROOT_TTL_LEDGERS,
+            );
+            return Ok(ledger);
+        }
+
+        let ledger = env.ledger().sequence();
+        storage.set(&key, &ledger);
+        storage.extend_ttl(
+            &key,
+            ANCHOR_ROOT_TTL_THRESHOLD,
+            ANCHOR_ROOT_TTL_LEDGERS,
+        );
+        AnchorRootRecordedEvent {
+            root,
+            ledger,
+        }
+        .publish(&env);
+
+        Ok(ledger)
+    }
+
+    /// Return the ledger where a root was recorded, renewing its TTL.
+    /// `None` means the root is not currently recorded by this contract.
+    pub fn verify_anchor_root(env: Env, root: BytesN<32>) -> Option<u32> {
+        let key = DataKey::AnchorRoot(root);
+        let storage = env.storage().persistent();
+        let ledger = storage.get::<_, u32>(&key)?;
+        storage.extend_ttl(
+            &key,
+            ANCHOR_ROOT_TTL_THRESHOLD,
+            ANCHOR_ROOT_TTL_LEDGERS,
+        );
+        Some(ledger)
     }
 
     /// Return the total number of unique anchored confessions.
@@ -519,9 +588,7 @@ impl ConfessionAnchor {
             return Err(Error::AlreadyPaused);
         }
 
-        emergency_pause::set_paused_internal(&env, true);
-        emergency_pause::events::emit_paused(&env, &caller, reason);
-        Ok(())
+        emergency_pause::set_paused_internal(&env, true, &caller, reason).map_err(Error::from)
     }
 
     /// Unpause the contract (owner/admin).
@@ -532,14 +599,19 @@ impl ConfessionAnchor {
             return Err(Error::NotPaused);
         }
 
-        emergency_pause::set_paused_internal(&env, false);
-        emergency_pause::events::emit_unpaused(&env, &caller, reason);
-        Ok(())
+        emergency_pause::set_paused_internal(&env, false, &caller, reason).map_err(Error::from)
     }
 
     /// Check if the contract is paused.
     pub fn is_paused(env: Env) -> bool {
         emergency_pause::is_paused(&env)
+    }
+
+    /// Return the most recent pause and resume audit records.
+    /// The complete transition history is available from the `pause_audit`
+    /// contract event stream.
+    pub fn get_pause_audit(env: Env) -> soroban_sdk::Vec<PauseAuditRecord> {
+        emergency_pause::get_pause_audit(&env)
     }
 }
 
@@ -680,6 +752,26 @@ mod test {
 
         let result = client.verify_confession(&hash);
         assert_eq!(result, None);
+    }
+
+    #[test]
+    fn anchor_root_is_admin_recorded_immutable_and_readable() {
+        let (env, client) = new_client();
+        let owner = Address::generate(&env);
+        let unauthorized = Address::generate(&env);
+        let root = sample_hash(&env, 0xA1);
+
+        client.initialize(&owner);
+        let first_ledger = client.record_anchor_root(&owner, &root);
+        advance_ledger(&env, 1);
+
+        assert_eq!(client.verify_anchor_root(&root), Some(first_ledger));
+        assert_eq!(client.record_anchor_root(&owner, &root), first_ledger);
+        assert_eq!(client.verify_anchor_root(&root), Some(first_ledger));
+        assert!(client
+            .try_record_anchor_root(&unauthorized, &sample_hash(&env, 0xA2))
+            .is_err());
+        assert_eq!(client.verify_anchor_root(&sample_hash(&env, 0xA2)), None);
     }
 
     #[test]
@@ -1127,14 +1219,15 @@ mod test {
 
         assert_eq!(info.event_schema_version, events::EVENT_SCHEMA_VERSION);
         assert_eq!(info.error_registry_version, errors::ERROR_REGISTRY_VERSION);
-        assert_eq!(info.capabilities.len(), 7);
+        assert_eq!(info.capabilities.len(), 8);
         assert_eq!(info.capabilities.get(0), Some(CAPABILITY_ANCHOR_V1));
         assert_eq!(info.capabilities.get(1), Some(CAPABILITY_VERIFY_V1));
-        assert_eq!(info.capabilities.get(2), Some(CAPABILITY_COUNT_V1));
-        assert_eq!(info.capabilities.get(3), Some(CAPABILITY_EVENT_V1));
-        assert_eq!(info.capabilities.get(4), Some(CAPABILITY_META_V1));
-        assert_eq!(info.capabilities.get(5), Some(CAPABILITY_ADMIN_V1));
-        assert_eq!(info.capabilities.get(6), Some(CAPABILITY_PAUSE_V1));
+        assert_eq!(info.capabilities.get(2), Some(CAPABILITY_ROOT_V1));
+        assert_eq!(info.capabilities.get(3), Some(CAPABILITY_COUNT_V1));
+        assert_eq!(info.capabilities.get(4), Some(CAPABILITY_EVENT_V1));
+        assert_eq!(info.capabilities.get(5), Some(CAPABILITY_META_V1));
+        assert_eq!(info.capabilities.get(6), Some(CAPABILITY_ADMIN_V1));
+        assert_eq!(info.capabilities.get(7), Some(CAPABILITY_PAUSE_V1));
     }
 
     #[test]
@@ -1143,6 +1236,7 @@ mod test {
 
         assert!(client.has_capability(&CAPABILITY_META_V1));
         assert!(client.has_capability(&CAPABILITY_ANCHOR_V1));
+        assert!(client.has_capability(&CAPABILITY_ROOT_V1));
         assert!(!client.has_capability(&symbol_short!("unknwnv1")));
     }
 
@@ -1333,8 +1427,51 @@ mod test {
     }
 
     #[test]
-    #[should_panic(expected = "pause reason too long")]
-    fn pause_reason_limit_plus_one_rejected() {
+    fn pause_emits_legacy_and_versioned_audit_events_with_ledger_context() {
+        let (env, client) = new_client();
+        let owner = Address::generate(&env);
+        client.initialize(&owner);
+        let reason = SorobanString::from_str(&env, "incident response");
+
+        client.pause(&owner, &reason);
+
+        let events = env.events().all();
+        assert_eq!(events.len(), 2);
+        let (_, _, legacy_data) = events.first().unwrap();
+        let legacy: SorobanString = legacy_data.into_val(&env);
+        assert_eq!(legacy, reason);
+        let (_, _, audit_data) = events.last().unwrap();
+        let audit: (u32, bool, Address, SorobanString, u32, u64) = audit_data.into_val(&env);
+        assert_eq!(audit.0, emergency_pause::events::PAUSE_AUDIT_EVENT_VERSION);
+        assert!(audit.1);
+        assert_eq!(audit.2, owner);
+        assert_eq!(audit.3, reason);
+        assert_eq!(audit.4, env.ledger().sequence());
+        assert_eq!(audit.5, env.ledger().timestamp());
+
+        let resume_reason = SorobanString::from_str(&env, "recovery verified");
+        client.unpause(&owner, &resume_reason);
+        let events = env.events().all();
+        assert_eq!(events.len(), 2);
+        let (_, _, legacy_resume_data) = events.first().unwrap();
+        let legacy_resume: SorobanString = legacy_resume_data.into_val(&env);
+        assert_eq!(legacy_resume, resume_reason);
+        let (_, _, resume_audit_data) = events.last().unwrap();
+        let resume_audit: (u32, bool, Address, SorobanString, u32, u64) =
+            resume_audit_data.into_val(&env);
+        assert_eq!(
+            resume_audit.0,
+            emergency_pause::events::PAUSE_AUDIT_EVENT_VERSION
+        );
+        assert!(!resume_audit.1);
+        assert_eq!(resume_audit.2, owner);
+        assert_eq!(resume_audit.3, resume_reason);
+        assert_eq!(resume_audit.4, env.ledger().sequence());
+        assert_eq!(resume_audit.5, env.ledger().timestamp());
+    }
+
+    #[test]
+    fn pause_reason_limit_plus_one_returns_validation_error() {
         let (env, client) = new_client();
         let owner = Address::generate(&env);
         let reason = SorobanString::from_str(
@@ -1344,6 +1481,12 @@ mod test {
 
         client.initialize(&owner);
 
-        client.pause(&owner, &reason);
+        assert_eq!(
+            client.try_pause(&owner, &reason),
+            Err(Ok(Error::PauseReasonTooLong))
+        );
+        assert!(!client.is_paused());
+        assert!(client.get_pause_audit().is_empty());
+        assert!(env.events().all().is_empty());
     }
 }
