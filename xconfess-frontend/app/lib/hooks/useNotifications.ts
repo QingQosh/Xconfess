@@ -26,6 +26,7 @@ interface UseNotificationsReturn {
   reconnectAttempts: number;
   loading: boolean;
   markAsRead: (notificationId: string) => Promise<void>;
+  markGroupAsRead: (notificationIds: string[]) => Promise<void>;
   markAllAsRead: () => Promise<void>;
   fetchNotifications: (filter?: NotificationFilter) => Promise<void>;
   deleteNotification: (notificationId: string) => Promise<void>;
@@ -204,6 +205,36 @@ export function useNotifications(userId: string): UseNotificationsReturn {
     }
   }, [handleError]);
 
+  const markGroupAsRead = useCallback(async (notificationIds: string[]) => {
+    const includedIds = new Set(notificationIds);
+    const unreadIds = notifications
+      .filter((notification) => includedIds.has(notification.id) && !notification.isRead)
+      .map((notification) => notification.id);
+
+    if (unreadIds.length === 0) return;
+
+    try {
+      const results = await Promise.allSettled(
+        unreadIds.map((notificationId) => notificationApi.markAsRead(notificationId))
+      );
+      const failedResult = results.find((result) => result.status === "rejected");
+      if (failedResult?.status === "rejected") {
+        throw failedResult.reason;
+      }
+
+      const readIds = new Set(unreadIds);
+      setNotifications((prev) =>
+        prev.map((notification) =>
+          readIds.has(notification.id) ? { ...notification, isRead: true } : notification
+        )
+      );
+      setUnreadCount((prev) => Math.max(0, prev - unreadIds.length));
+    } catch (error) {
+      handleError(error, "Unable to mark this notification group as read. Please try again.");
+      throw error;
+    }
+  }, [handleError, notifications]);
+
   const markAllAsRead = useCallback(async () => {
     try {
       await notificationApi.markAllAsRead();
@@ -279,6 +310,7 @@ export function useNotifications(userId: string): UseNotificationsReturn {
     reconnectAttempts,
     loading,
     markAsRead,
+    markGroupAsRead,
     markAllAsRead,
     fetchNotifications,
     deleteNotification,

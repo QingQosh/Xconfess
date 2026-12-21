@@ -361,3 +361,64 @@ describe("useNotifications — markAsRead (single)", () => {
     expect(result.current.unreadCount).toBe(0);
   });
 });
+
+describe("useNotifications — markGroupAsRead", () => {
+  it("updates only included unread notifications after all requests succeed", async () => {
+    const included = [
+      makeNotification({ id: "n1", metadata: { confessionId: "confession-1" } }),
+      makeNotification({ id: "n2", metadata: { confessionId: "confession-1" } }),
+    ];
+    const unrelated = makeNotification({
+      id: "n3",
+      metadata: { confessionId: "confession-2" },
+    });
+    mockGetNotifications.mockResolvedValue(makePaginatedResponse([...included, unrelated], 3));
+    mockMarkAsRead.mockResolvedValue(undefined);
+
+    const { result } = renderHook(() => useNotifications("user-1"));
+
+    await act(async () => { await result.current.fetchNotifications(); });
+    await act(async () => { await result.current.markGroupAsRead(["n1", "n2"]); });
+
+    expect(mockMarkAsRead).toHaveBeenCalledTimes(2);
+    expect(mockMarkAsRead).toHaveBeenNthCalledWith(1, "n1");
+    expect(mockMarkAsRead).toHaveBeenNthCalledWith(2, "n2");
+    expect(result.current.notifications.filter((notification) => notification.isRead).map((notification) => notification.id))
+      .toEqual(["n1", "n2"]);
+    expect(result.current.unreadCount).toBe(1);
+  });
+
+  it("keeps the group unread after partial failure and retries only included IDs", async () => {
+    const included = [
+      makeNotification({ id: "n1", metadata: { confessionId: "confession-1" } }),
+      makeNotification({ id: "n2", metadata: { confessionId: "confession-1" } }),
+    ];
+    const unrelated = makeNotification({
+      id: "n3",
+      metadata: { confessionId: "confession-2" },
+    });
+    mockGetNotifications.mockResolvedValue(makePaginatedResponse([...included, unrelated], 3));
+    mockMarkAsRead
+      .mockResolvedValueOnce(undefined)
+      .mockRejectedValueOnce(new Error("network error"));
+
+    const { result } = renderHook(() => useNotifications("user-1"));
+    await act(async () => { await result.current.fetchNotifications(); });
+
+    await act(async () => {
+      await expect(result.current.markGroupAsRead(["n1", "n2"])).rejects.toThrow("network error");
+    });
+
+    expect(result.current.notifications.every((notification) => !notification.isRead)).toBe(true);
+    expect(result.current.unreadCount).toBe(3);
+    expect(mockMarkAsRead).toHaveBeenCalledTimes(2);
+
+    mockMarkAsRead.mockResolvedValue(undefined);
+    await act(async () => { await result.current.markGroupAsRead(["n1", "n2"]); });
+
+    expect(mockMarkAsRead).toHaveBeenCalledTimes(4);
+    expect(result.current.notifications.map((notification) => notification.isRead))
+      .toEqual([true, true, false]);
+    expect(result.current.unreadCount).toBe(1);
+  });
+});

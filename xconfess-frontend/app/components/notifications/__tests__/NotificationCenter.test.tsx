@@ -1,4 +1,4 @@
-import { render, screen, fireEvent } from "@testing-library/react";
+import { render, screen, fireEvent, waitFor } from "@testing-library/react";
 import { NotificationCenter } from "../NotificationCenter";
 import { ToastProvider } from "@/app/components/common/Toast";
 import { NotificationType, type Notification } from "@/app/types/notifications";
@@ -34,6 +34,7 @@ jest.mock("@/app/lib/api/notification", () => ({
 const stateHolder: { current: Record<string, unknown> } = { current: {} };
 
 const mockMarkAsRead = jest.fn();
+const mockMarkGroupAsRead = jest.fn();
 const mockMarkAllAsRead = jest.fn();
 const mockFetchNotifications = jest.fn();
 const mockDeleteNotification = jest.fn();
@@ -59,6 +60,7 @@ function setState(notifications: Notification[], unreadCount = notifications.fil
     isConnected: false,
     loading: false,
     markAsRead: mockMarkAsRead,
+    markGroupAsRead: mockMarkGroupAsRead,
     markAllAsRead: mockMarkAllAsRead,
     fetchNotifications: mockFetchNotifications,
     deleteNotification: mockDeleteNotification,
@@ -75,6 +77,7 @@ function renderCenter() {
 
 beforeEach(() => {
   mockMarkAsRead.mockReset();
+  mockMarkGroupAsRead.mockReset().mockResolvedValue(undefined);
   mockMarkAllAsRead.mockReset();
   mockFetchNotifications.mockReset();
   mockDeleteNotification.mockReset();
@@ -125,6 +128,94 @@ describe("NotificationCenter", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "Mark all read" }));
     expect(mockMarkAllAsRead).toHaveBeenCalledTimes(1);
+  });
+
+  test("group controls expand and collapse only notifications for the same user, type, and confession", async () => {
+    setState([
+      makeNotification({ id: "n-1", metadata: { confessionId: "confession-1" } }),
+      makeNotification({ id: "n-2", metadata: { confessionId: "confession-1" } }),
+      makeNotification({ id: "n-other-confession", metadata: { confessionId: "confession-2" } }),
+      makeNotification({
+        id: "n-other-user",
+        userId: "other-user",
+        metadata: { confessionId: "confession-1" },
+      }),
+    ]);
+    renderCenter();
+
+    const collapseButton = screen.getByRole("button", {
+      name: "Collapse New reaction on your confession group of 2 notifications",
+    });
+    expect(collapseButton).toHaveAttribute("aria-expanded", "true");
+
+    fireEvent.click(collapseButton);
+    const expandButton = screen.getByRole("button", {
+      name: "Expand New reaction on your confession group of 2 notifications",
+    });
+    expect(expandButton).toHaveAttribute("aria-expanded", "false");
+    expect(screen.getAllByRole("button", { name: "Mark as read" })).toHaveLength(2);
+
+    fireEvent.click(expandButton);
+    await waitFor(() => {
+      expect(screen.getAllByRole("button", { name: "Mark as read" })).toHaveLength(4);
+    });
+  });
+
+  test("marking a group read includes only its unread event IDs", async () => {
+    setState([
+      makeNotification({ id: "n-1", metadata: { confessionId: "confession-1" } }),
+      makeNotification({ id: "n-2", metadata: { confessionId: "confession-1" } }),
+      makeNotification({ id: "n-other", metadata: { confessionId: "confession-2" } }),
+      makeNotification({
+        id: "n-other-user",
+        userId: "other-user",
+        metadata: { confessionId: "confession-1" },
+      }),
+    ]);
+    renderCenter();
+
+    fireEvent.click(
+      screen.getByRole("button", {
+        name: "Mark New reaction on your confession group of 2 unread notifications as read",
+      }),
+    );
+
+    await waitFor(() => {
+      expect(screen.getByRole("status")).toHaveTextContent("2 notifications marked as read.");
+    });
+    expect(mockMarkGroupAsRead).toHaveBeenCalledWith(["n-1", "n-2"]);
+    expect(mockMarkAsRead).not.toHaveBeenCalled();
+    expect(mockMarkAllAsRead).not.toHaveBeenCalled();
+  });
+
+  test("announces group failure and permits retrying the same group", async () => {
+    mockMarkGroupAsRead
+      .mockRejectedValueOnce(new Error("network error"))
+      .mockResolvedValueOnce(undefined);
+    setState([
+      makeNotification({ id: "n-1", metadata: { confessionId: "confession-1" } }),
+      makeNotification({ id: "n-2", metadata: { confessionId: "confession-1" } }),
+    ]);
+    renderCenter();
+
+    const readGroup = () =>
+      screen.getByRole("button", {
+        name: "Mark New reaction on your confession group of 2 unread notifications as read",
+      });
+
+    fireEvent.click(readGroup());
+    await waitFor(() => {
+      expect(screen.getByRole("status")).toHaveTextContent(
+        "Could not mark every notification as read. Your current inbox state is unchanged; retry to sync the group.",
+      );
+    });
+
+    fireEvent.click(readGroup());
+    await waitFor(() => {
+      expect(screen.getByRole("status")).toHaveTextContent("2 notifications marked as read.");
+    });
+    expect(mockMarkGroupAsRead).toHaveBeenNthCalledWith(1, ["n-1", "n-2"]);
+    expect(mockMarkGroupAsRead).toHaveBeenNthCalledWith(2, ["n-1", "n-2"]);
   });
 
   test("opens the preferences panel", () => {

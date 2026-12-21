@@ -19,6 +19,14 @@ Next.js 16 App Router frontend for xConfess.
 - admin moderation, reports, analytics, and user management
 - Stellar anchoring and tipping surfaces
 
+### Notification inbox
+
+Notifications for the same user, type, and confession are grouped together. Groups
+can be expanded or collapsed, and “Mark group as read” affects only the unread
+notifications shown in that group. Individual notifications retain their own
+“Mark as read” action. If any request in a group action fails, the inbox keeps the
+group unread and announces the failure so the action can be retried.
+
 ## Local Development
 
 From the repo root:

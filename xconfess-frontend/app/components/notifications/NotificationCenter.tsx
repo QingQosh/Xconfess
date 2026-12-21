@@ -1,10 +1,10 @@
 "use client";
 
-import { useState, useEffect } from "react";
+import { useState, useEffect, useId } from "react";
 import { Settings, CheckCheck, Filter, X } from "lucide-react";
 import { NotificationItem } from "./NotificationItem";
 import { NotificationPreferences } from "./NotificationPreference";
-import { NotificationType } from "@/app/types/notifications";
+import { NotificationType, type Notification } from "@/app/types/notifications";
 import { useNotifications } from "@/app/lib/hooks/useNotifications";
 import { useTranslation } from "@/app/lib/i18n";
 
@@ -12,10 +12,42 @@ interface NotificationCenterProps {
   onClose?: () => void;
 }
 
+interface NotificationGroup {
+  key: string;
+  notifications: Notification[];
+}
+
+function groupNotifications(notifications: Notification[]): NotificationGroup[] {
+  const groups = new Map<string, Notification[]>();
+
+  for (const notification of notifications) {
+    const confessionId = notification.metadata?.confessionId;
+    const key = confessionId
+      ? JSON.stringify([notification.userId, notification.type, confessionId])
+      : `notification:${notification.id}`;
+    const group = groups.get(key);
+
+    if (group) {
+      group.push(notification);
+    } else {
+      groups.set(key, [notification]);
+    }
+  }
+
+  return Array.from(groups, ([key, groupedNotifications]) => ({
+    key,
+    notifications: groupedNotifications,
+  }));
+}
+
 export function NotificationCenter({ onClose }: NotificationCenterProps) {
   const [showPreferences, setShowPreferences] = useState(false);
   const [filterType, setFilterType] = useState<NotificationType | "all">("all");
   const [showUnreadOnly, setShowUnreadOnly] = useState(false);
+  const [collapsedGroups, setCollapsedGroups] = useState<Set<string>>(() => new Set());
+  const [pendingGroupKey, setPendingGroupKey] = useState<string | null>(null);
+  const [groupActionStatus, setGroupActionStatus] = useState("");
+  const groupListId = useId();
 
   // Get user ID from your auth context
   const userId = "current-user-id"; // Replace with actual user ID
@@ -26,6 +58,7 @@ export function NotificationCenter({ onClose }: NotificationCenterProps) {
     isConnected,
     loading,
     markAsRead,
+    markGroupAsRead,
     markAllAsRead,
     fetchNotifications,
     deleteNotification,
@@ -45,6 +78,37 @@ export function NotificationCenter({ onClose }: NotificationCenterProps) {
     if (filterType !== "all" && notification.type !== filterType) return false;
     return true;
   });
+  const notificationGroups = groupNotifications(filteredNotifications);
+
+  const toggleGroup = (groupKey: string) => {
+    setCollapsedGroups((previous) => {
+      const next = new Set(previous);
+      if (next.has(groupKey)) {
+        next.delete(groupKey);
+      } else {
+        next.add(groupKey);
+      }
+      return next;
+    });
+  };
+
+  const handleMarkGroupAsRead = async (group: NotificationGroup) => {
+    const unreadIds = group.notifications
+      .filter((notification) => !notification.isRead)
+      .map((notification) => notification.id);
+    if (unreadIds.length === 0) return;
+
+    setPendingGroupKey(group.key);
+    setGroupActionStatus(t("notifications.markingGroupAsRead"));
+    try {
+      await markGroupAsRead(unreadIds);
+      setGroupActionStatus(t("notifications.groupReadSuccess", { count: unreadIds.length }));
+    } catch {
+      setGroupActionStatus(t("notifications.groupReadFailure"));
+    } finally {
+      setPendingGroupKey(null);
+    }
+  };
 
   const notificationTypes = [
     { value: "all", label: "All" },
@@ -162,6 +226,9 @@ export function NotificationCenter({ onClose }: NotificationCenterProps) {
 
       {/* Notification List */}
       <div className="flex-1 overflow-y-auto">
+        <p className="sr-only" role="status" aria-live="polite" aria-atomic="true">
+          {groupActionStatus}
+        </p>
         {loading && notifications.length === 0 ? (
           <div className="flex items-center justify-center h-40">
             <div className="animate-spin rounded-full h-8 w-8 border-b-2 border-blue-600"></div>
@@ -182,14 +249,77 @@ export function NotificationCenter({ onClose }: NotificationCenterProps) {
           </div>
         ) : (
           <div className="divide-y divide-gray-200">
-            {filteredNotifications.map((notification) => (
-              <NotificationItem
-                key={notification.id}
-                notification={notification}
-                onMarkAsRead={markAsRead}
-                onDelete={deleteNotification}
-              />
-            ))}
+            {notificationGroups.map((group, groupIndex) => {
+              if (group.notifications.length === 1) {
+                const notification = group.notifications[0];
+                return (
+                  <NotificationItem
+                    key={notification.id}
+                    notification={notification}
+                    onMarkAsRead={markAsRead}
+                    onDelete={deleteNotification}
+                  />
+                );
+              }
+
+              const isCollapsed = collapsedGroups.has(group.key);
+              const unreadCountInGroup = group.notifications.filter(
+                (notification) => !notification.isRead
+              ).length;
+              const groupContentId = `${groupListId}-group-${groupIndex}`;
+
+              return (
+                <section key={group.key} aria-label={group.notifications[0].title}>
+                  <div className="flex items-center justify-between gap-2 bg-gray-50 px-4 py-3">
+                    <button
+                      type="button"
+                      aria-expanded={!isCollapsed}
+                      aria-controls={groupContentId}
+                      aria-label={t(
+                        isCollapsed ? "notifications.expandGroup" : "notifications.collapseGroup",
+                        {
+                          title: group.notifications[0].title,
+                          count: group.notifications.length,
+                        }
+                      )}
+                      onClick={() => toggleGroup(group.key)}
+                      className="min-w-0 flex-1 text-left text-sm font-medium text-gray-800"
+                    >
+                      <span>{group.notifications[0].title}</span>
+                      <span className="ml-2 text-xs text-gray-500">
+                        {t("notifications.groupCount", { count: group.notifications.length })}
+                      </span>
+                    </button>
+                    {unreadCountInGroup > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => void handleMarkGroupAsRead(group)}
+                        disabled={pendingGroupKey !== null}
+                        aria-label={t("notifications.markGroupAsReadAccessible", {
+                          title: group.notifications[0].title,
+                          count: unreadCountInGroup,
+                        })}
+                        className="shrink-0 text-xs font-medium text-blue-600 hover:text-blue-700 disabled:opacity-50"
+                      >
+                        {pendingGroupKey === group.key
+                          ? t("notifications.markingGroupAsRead")
+                          : t("notifications.markGroupAsRead")}
+                      </button>
+                    )}
+                  </div>
+                  <div id={groupContentId} hidden={isCollapsed}>
+                    {group.notifications.map((notification) => (
+                      <NotificationItem
+                        key={notification.id}
+                        notification={notification}
+                        onMarkAsRead={markAsRead}
+                        onDelete={deleteNotification}
+                      />
+                    ))}
+                  </div>
+                </section>
+              );
+            })}
           </div>
         )}
       </div>
